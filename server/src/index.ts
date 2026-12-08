@@ -1,5 +1,4 @@
 import express, { type Request, type Response } from "express";
-// import os from "os";
 
 import { networkInterfaces } from "os";
 
