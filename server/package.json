@@ -16,6 +16,10 @@
     "multicast-dns": "^7.2.5"
   },
   "devDependencies": {
-    "@types/multicast-dns": "^7.2.4"
+    "@types/express": "^5.0.6",
+    "@types/multicast-dns": "^7.2.4",
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   }
 }

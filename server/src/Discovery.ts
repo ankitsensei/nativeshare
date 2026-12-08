@@ -1,103 +1,155 @@
-import createMdns from "multicast-dns";
+import express from "express";
+import os from "node:os";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
-interface DiscoveredDevice {
+const app = express();
+const PORT = 3000;
+
+const execFileAsync = promisify(execFile);
+
+interface NetworkInterface {
+  name: string;
+  address: string;
+  netmask: string;
+}
+
+interface Device {
   ip: string;
-  hostnames: Set<string>;
-  services: Set<string>;
+  mac?: string;
 }
 
-const mdns = createMdns({ reuseAddr: true });
-
-const devices = new Map<string, DiscoveredDevice>();
-
-const queried = new Set<string>();
-
-function query(name: string, type: string) {
-  const key = `${name}:${type}`;
-
-  if (queried.has(key)) return;
-
-  queried.add(key);
-
-  mdns.query(name, type);
+// Convert IPv4 address to unsigned integer
+function ipToNumber(ip: string): number {
+  return ip
+    .split(".")
+    .reduce((result, octet) => ((result << 8) | Number(octet)) >>> 0, 0);
 }
 
-function discoverDevices(): Promise<DiscoveredDevice[]> {
-  return new Promise((resolve) => {
-    console.log("Searching for mDNS devices...\n");
+// Convert integer back to IPv4
+function numberToIp(num: number): string {
+  return [
+    (num >>> 24) & 255,
+    (num >>> 16) & 255,
+    (num >>> 8) & 255,
+    num & 255,
+  ].join(".");
+}
 
-    mdns.on("response", (packet) => {
-      const records = [
-        ...(packet.answers ?? []),
-        ...(packet.additionals ?? []),
-        ...(packet.authorities ?? []),
-      ];
+// Find the local network
+function getLocalNetwork(): string {
+  const interfaces = os.networkInterfaces();
 
-      for (const record of records) {
-        // Discover available service types
-        if (
-          record.type === "PTR" &&
-          record.name === "_services._dns-sd._udp.local"
-        ) {
-          query(String(record.data), "PTR");
-        }
+  const available: NetworkInterface[] = [];
 
-        // Discover individual service instances
-        if (
-          record.type === "PTR" &&
-          record.name !== "_services._dns-sd._udp.local"
-        ) {
-          query(String(record.data), "SRV");
-        }
+  for (const [name, nets] of Object.entries(interfaces)) {
+    for (const net of nets ?? []) {
+      if (net.family !== "IPv4" || net.internal) continue;
 
-        // Resolve service hostname
-        if (record.type === "SRV") {
-          const srv = record.data as { target: string };
+      const ip = ipToNumber(net.address);
+      const mask = ipToNumber(net.netmask);
 
-          query(srv.target, "A");
-        }
+      // Only scan private IPv4 networks
+      const isPrivate =
+        ip >>> 24 === 10 || ip >>> 20 === 0xac1 || ip >>> 16 === 0xc0a8;
 
-        // Collect IPv4 addresses
-        if (record.type === "A") {
-          const ip = String(record.data);
-          const hostname = record.name;
+      if (!isPrivate) continue;
 
-          if (!devices.has(ip)) {
-            devices.set(ip, {
-              ip,
-              hostnames: new Set(),
-              services: new Set(),
-            });
-          }
+      // Validate contiguous subnet mask
+      const inverse = ~mask >>> 0;
 
-          const device = devices.get(ip)!;
-          device.hostnames.add(hostname);
-        }
-      }
+      if ((inverse & (inverse + 1)) !== 0) continue;
+
+      available.push({
+        name,
+        address: net.address,
+        netmask: net.netmask,
+      });
+    }
+  }
+
+  if (available.length === 0) {
+    throw new Error("No private IPv4 network found");
+  }
+
+  // Optionally select an interface using SCAN_INTERFACE
+  const selected = process.env.SCAN_INTERFACE
+    ? available.find((item) => item.name === process.env.SCAN_INTERFACE)
+    : available[0];
+
+  if (!selected) {
+    throw new Error("Requested network interface not found");
+  }
+
+  const ip = ipToNumber(selected.address);
+  const mask = ipToNumber(selected.netmask);
+
+  const prefix = mask.toString(2).replace(/0/g, "").length;
+
+  const network = (ip & mask) >>> 0;
+
+  console.log("Selected interface:", selected.name);
+  console.log("Local IP:", selected.address);
+
+  return `${numberToIp(network)}/${prefix}`;
+}
+
+// Scan the network using Nmap
+async function scanNetwork(): Promise<Device[]> {
+  const subnet = getLocalNetwork();
+
+  console.log("Scanning:", subnet);
+
+  const { stdout } = await execFileAsync(
+    "nmap",
+    ["-sn", "-n", "-oG", "-", subnet],
+    {
+      timeout: 60000,
+      maxBuffer: 10 * 1024 * 1024,
+    },
+  );
+
+  const devices: Device[] = [];
+
+  for (const line of stdout.split("\n")) {
+    const match = line.match(/^Host:\s+([\d.]+).*Status:\s+Up/);
+
+    if (!match) continue;
+
+    const ip = match[1];
+
+    const macMatch = line.match(/MAC Address:\s+([0-9A-Fa-f:]+)/);
+
+    devices.push({
+      ip,
+      ...(macMatch && { mac: macMatch[1] }),
     });
+  }
 
-    // Start DNS-SD service enumeration
-    query("_services._dns-sd._udp.local", "PTR");
-
-    // Collect responses for 8 seconds
-    setTimeout(() => {
-      mdns.destroy();
-
-      const result = [...devices.values()];
-
-      console.log("\nDiscovered devices:");
-
-      console.log(
-        result.map((device) => ({
-          ip: device.ip,
-          hostnames: [...device.hostnames],
-          services: [...device.services],
-        })),
-      );
-
-      resolve(result);
-    }, 8000);
-  });
+  return devices;
 }
 
-discoverDevices();
+// API endpoint
+app.get("/api/devices", async (_req, res) => {
+  try {
+    const devices = await scanNetwork();
+    console.log(devices)
+
+    res.json({
+      success: true,
+      count: devices.length,
+      devices,
+    });
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      success: false,
+      message: error instanceof Error ? error.message : "Network scan failed",
+    });
+  }
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Server running on port ${PORT}`);
+});
