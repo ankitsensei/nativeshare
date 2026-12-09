@@ -2,8 +2,10 @@ import express from "express";
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import cors from "cors";
 
 const app = express();
+app.use(cors());
 const PORT = 3000;
 
 const exec = promisify(execFile);
