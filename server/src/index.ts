@@ -1,14 +1,29 @@
 import express from "express";
 import os from "node:os";
+import dgram from "node:dgram";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import cors from "cors";
+import {
+  decode as decodeDnsPacket,
+  encode as encodeDnsPacket,
+} from "dns-packet";
 
 const app = express();
 app.use(cors());
 const PORT = 3000;
 
+const MDNS_PORT = 5353;
+const MDNS_REVERSE_LOOKUP_TIMEOUT_MS = 1500;
+
 const exec = promisify(execFile);
+
+interface Device {
+  ip: string;
+  name?: string;
+  mac?: string;
+  vendor?: string;
+}
 
 function ipToNumber(ip: string): number {
   return ip
@@ -77,27 +92,154 @@ function createCIDR(ip: string, netmask: string): string {
   return `${numberToIp(network)}/${prefix}`;
 }
 
+async function resolveNamesWithMdns(
+  ips: string[],
+): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  if (ips.length === 0) return names;
+
+  const socket = dgram.createSocket("udp4");
+  const ipByReverseName = new Map(
+    ips.map((ip) => [`${ip.split(".").reverse().join(".")}.in-addr.arpa`, ip]),
+  );
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let retryTimer: NodeJS.Timeout | null = null;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+
+      if (retryTimer) clearTimeout(retryTimer);
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+
+      socket.removeAllListeners();
+
+      try {
+        socket.close();
+      } catch {
+        // Socket was already closed.
+      }
+
+      resolve(names);
+    };
+
+    const queryHosts = () => {
+      for (const [reverseName] of ipByReverseName) {
+        const query = encodeDnsPacket({
+          type: "query",
+          questions: [{ name: reverseName, type: "PTR" }],
+        });
+
+        // Set the mDNS unicast-response (QU) bit so devices answer directly.
+        query.writeUInt16BE(
+          query.readUInt16BE(query.length - 2) | 0x8000,
+          query.length - 2,
+        );
+
+        const ip = ipByReverseName.get(reverseName);
+
+        if (ip) {
+          socket.send(query, MDNS_PORT, ip, () => {
+            // A failed lookup should not reject the whole scan.
+          });
+        }
+      }
+    };
+
+    socket.on("message", (message) => {
+      try {
+        const packet = decodeDnsPacket(message);
+
+        for (const answer of packet.answers ?? []) {
+          if (answer.type !== "PTR" || typeof answer.data !== "string") continue;
+
+          const ip = ipByReverseName.get(answer.name.toLowerCase());
+          if (!ip) continue;
+
+          names.set(ip, answer.data.trim().replace(/\.$/, ""));
+        }
+
+        if (names.size === ipByReverseName.size) finish();
+      } catch {
+        // Ignore malformed packets; another response may still arrive.
+      }
+    });
+
+    socket.on("error", finish);
+
+    socket.bind(0, () => {
+      queryHosts();
+      retryTimer = setTimeout(queryHosts, 500);
+    });
+
+    timeoutTimer = setTimeout(finish, MDNS_REVERSE_LOOKUP_TIMEOUT_MS);
+  });
+}
+
 async function getConnectedDevices() {
   const subnet = getNetworkCIDR();
 
   const { stdout } = await exec(
     "nmap",
-    ["-sn", "-PR", "-n", "--reason", "-oG", "-", subnet],
+    ["-sn", "-PR", "--reason", "-oG", "-", subnet],
     {
       timeout: 60000,
       maxBuffer: 10 * 1024 * 1024,
     },
   );
 
-  const devices = stdout
-    .split("\n")
-    .filter((line) => line.includes("Status: Up"))
-    .map((line) => {
-      const match = line.match(/^Host:\s+([\d.]+)/);
+  const hosts = new Map<string, Device>();
 
-      return match ? { ip: match[1] } : null;
-    })
-    .filter((device): device is { ip: string } => device !== null);
+  for (const line of stdout.split("\n")) {
+    if (!line.includes("Status: Up")) continue;
+
+    const match = line.match(/^Host:\s+([\d.]+)\s*(?:\(([^)]*)\))?/);
+    if (!match) continue;
+
+    const [, ip, rawName] = match;
+    const name = rawName?.trim().replace(/\.$/, "");
+
+    hosts.set(ip, {
+      ip,
+      ...(name ? { name } : {}),
+    });
+  }
+
+  // MAC addresses are emitted on their own Host: line when available.
+  for (const line of stdout.split("\n")) {
+    const hostMatch = line.match(/^Host:\s+([\d.]+)/);
+    const macMatch = line.match(
+      /MAC Address:\s+([0-9A-Fa-f:]{17})(?:\s+\(([^)]+)\))?/,
+    );
+    if (!hostMatch || !macMatch) continue;
+
+    const device = hosts.get(hostMatch[1]);
+    if (!device) continue;
+
+    device.mac = macMatch[1].toUpperCase();
+    if (macMatch[2]) device.vendor = macMatch[2];
+  }
+
+  // Fall back to mDNS (Bonjour) for devices without a DNS name.
+  const unnamedIps = [...hosts.values()]
+    .filter((device) => !device.name)
+    .map((device) => device.ip);
+
+  if (unnamedIps.length > 0) {
+    const mdnsNames = await resolveNamesWithMdns(unnamedIps);
+
+    for (const ip of unnamedIps) {
+      const name = mdnsNames.get(ip);
+      if (name) hosts.get(ip)!.name = name;
+    }
+  }
+
+  const devices = [...hosts.values()].sort(
+    (a, b) => ipToNumber(a.ip) - ipToNumber(b.ip),
+  );
 
   return {
     subnet,
